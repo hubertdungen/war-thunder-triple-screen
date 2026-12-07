@@ -70,6 +70,23 @@ try {
         throw "Synthetic triple-monitor target calculation failed."
     }
     Write-Output "PASS: disposable config backup/rewrite and 7680x1440 target calculation"
+
+    # Regression (0.1.1): a three-screen restore file must come back as three entries with int fields.
+    $statePath = Join-Path $testRoot "display-restore-state.json"
+    @(
+        [pscustomobject]@{Device='\\.\DISPLAY2';X=-1920;Y=0;Width=1920;Height=1080;Frequency=60},
+        [pscustomobject]@{Device='\\.\DISPLAY1';X=0;Y=0;Width=2560;Height=1440;Frequency=165},
+        [pscustomobject]@{Device='\\.\DISPLAY3';X=2560;Y=0;Width=1920;Height=1080;Frequency=75}
+    ) | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
+    $state = Read-DisplayState $statePath
+    if ($state.Count -ne 3) { throw "Expected 3 saved displays, got $($state.Count)." }
+    foreach ($s in $state) { $null = [int]$s.Width + [int]$s.Height + [int]$s.Frequency + [int]$s.X + [int]$s.Y }
+    if ([int]$state[0].X -ne -1920 -or [int]$state[2].Frequency -ne 75) { throw "Saved display values were not read back exactly." }
+    [pscustomobject]@{Device='\\.\DISPLAY1';X=0;Y=0;Width=2560;Height=1440;Frequency=165} | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
+    $single = Read-DisplayState $statePath
+    if ($single.Count -ne 1 -or [int]$single[0].Width -ne 2560) { throw "A single saved display was not read back as one entry." }
+    if (Test-LauncherRunning (Join-Path $testRoot "missing-launcher.exe")) { throw "A missing launcher must not count as running." }
+    Write-Output "PASS: display restore state reads back (3 screens and 1 screen) and launcher detection"
 } finally {
     if (Test-Path -LiteralPath $testRoot) {
         $resolved = (Resolve-Path -LiteralPath $testRoot).Path
