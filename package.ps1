@@ -1,4 +1,4 @@
-param([string]$Version = "0.1.0-beta")
+param([string]$Version = "0.1.1-beta")
 
 $ErrorActionPreference = "Stop"
 $projectRoot = $PSScriptRoot

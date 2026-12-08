@@ -23,7 +23,7 @@ $DisplayStatePath = Join-Path $LogRoot "display-restore-state.json"
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
     $line = "[{0}] [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Level, $Message
-    Write-Host $line
+    switch ($Level) { "ERROR" { Write-Host $line -ForegroundColor Red } "WARN" { Write-Host $line -ForegroundColor Yellow } default { Write-Host $line } }
     Add-Content -LiteralPath $LogPath -Value $line
 }
 
@@ -217,14 +217,27 @@ function Apply-DisplayPlan {
     $result=[WarThunderTripleScreen.Native]::CommitModes(); if ($result -ne 0) { throw "Windows rejected the display layout with result $result." }
 }
 
+function Read-DisplayState {
+    # Windows PowerShell 5.1 emits a JSON array as ONE pipeline object, so @(... | ConvertFrom-Json)
+    # became an array holding an array and every [int] cast failed. Enumerate it explicitly.
+    param([string]$Path)
+    $parsed=Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
+    return ,@($parsed | ForEach-Object { $_ })
+}
+
 function Restore-DisplayState {
     if (-not (Test-Path -LiteralPath $DisplayStatePath)) { throw "No saved display state was found at $DisplayStatePath" }
-    $state=@(Get-Content -Raw -LiteralPath $DisplayStatePath | ConvertFrom-Json)
+    $state=Read-DisplayState $DisplayStatePath
+    $present=@([System.Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.DeviceName })
+    $staged=0
     foreach ($s in $state) {
-        $result=[WarThunderTripleScreen.Native]::StageMode([string]$s.Device,[int]$s.Width,[int]$s.Height,[int]$s.Frequency,[int]$s.X,[int]$s.Y)
-        if ($result -ne 0) { throw "Windows rejected the restore mode for $($s.Device) with result $result." }
+        $device=[string]$s.Device
+        if ($present -notcontains $device) { Write-Log "Skipping $device during restore: it is no longer connected." "WARN"; continue }
+        $result=[WarThunderTripleScreen.Native]::StageMode($device,[int]$s.Width,[int]$s.Height,[int]$s.Frequency,[int]$s.X,[int]$s.Y)
+        if ($result -ne 0) { throw "Windows rejected the restore mode for $device with result $result." }
+        $staged++
     }
-    $result=[WarThunderTripleScreen.Native]::CommitModes(); if ($result -ne 0) { throw "Windows rejected the restored display layout with result $result." }
+    if ($staged -gt 0) { $result=[WarThunderTripleScreen.Native]::CommitModes(); if ($result -ne 0) { throw "Windows rejected the restored display layout with result $result." } }
     Remove-Item -LiteralPath $DisplayStatePath -Force
     Write-Log "Restored the saved Windows display layout."
 }
@@ -263,15 +276,45 @@ function Restore-WarThunderConfig {
     Copy-Item -LiteralPath $backup.FullName -Destination $path -Force; Write-Log "Restored config.blk from $($backup.FullName)"
 }
 
+function Test-LauncherRunning {
+    param([string]$LauncherPath)
+    if (-not $LauncherPath -or -not (Test-Path -LiteralPath $LauncherPath)) { return $false }
+    $full=[IO.Path]::GetFullPath($LauncherPath)
+    $filter="Name='{0}'" -f ([IO.Path]::GetFileName($full)).Replace("'","''")
+    try {
+        foreach ($p in @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop)) {
+            if ($p.ExecutablePath -and [string]::Equals([IO.Path]::GetFullPath($p.ExecutablePath),$full,[StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+    } catch {}
+    return $false
+}
+
 function Get-GameWindow {
-    param([string]$Name,[int]$WaitSeconds)
+    # Waits for the game window. While the official launcher is open (updating, patching or waiting
+    # for Play) or the game process is loading there is no time limit; WaitSeconds only counts while
+    # neither is running. Closing the launcher without starting the game cancels the session.
+    param([string]$Name,[int]$WaitSeconds,[string]$LauncherPath="")
     if ($Name.EndsWith(".exe")) { $Name=$Name.Substring(0,$Name.Length-4) }
-    $deadline=(Get-Date).AddSeconds($WaitSeconds)
-    while ((Get-Date) -lt $deadline) {
-        foreach ($process in [Diagnostics.Process]::GetProcessesByName($Name)) { try { $process.Refresh(); if ($process.MainWindowHandle -ne [IntPtr]::Zero) { return $process } } catch {} }
-        Start-Sleep -Milliseconds 500
+    $deadline=(Get-Date).AddSeconds($WaitSeconds); $lastNote=Get-Date; $sawLauncher=$false; $launcherGoneAt=$null
+    while ($true) {
+        $processes=@([Diagnostics.Process]::GetProcessesByName($Name))
+        foreach ($process in $processes) { try { $process.Refresh(); if ($process.MainWindowHandle -ne [IntPtr]::Zero) { return $process } } catch {} }
+        $launcherOpen=Test-LauncherRunning $LauncherPath
+        if ($launcherOpen -or $processes.Count -gt 0) {
+            if ($launcherOpen) { $sawLauncher=$true }
+            $launcherGoneAt=$null; $deadline=(Get-Date).AddSeconds($WaitSeconds)
+            if (((Get-Date)-$lastNote).TotalSeconds -ge 60) {
+                if ($processes.Count -gt 0) { Write-Log "The game is starting; still waiting for its window..." } else { Write-Log "The launcher is still open (updating or waiting for Play); still waiting for the game..." }
+                $lastNote=Get-Date
+            }
+        } elseif ($sawLauncher) {
+            if (-not $launcherGoneAt) { $launcherGoneAt=Get-Date }
+            elseif (((Get-Date)-$launcherGoneAt).TotalSeconds -ge 30) { throw [System.OperationCanceledException]::new("The launcher was closed without starting the game.") }
+        } elseif ((Get-Date) -ge $deadline) {
+            throw "No visible $Name window appeared within $WaitSeconds seconds."
+        }
+        Start-Sleep -Milliseconds 1000
     }
-    throw "No visible $Name window appeared within $WaitSeconds seconds."
 }
 
 function Get-WindowRectangle {
@@ -318,13 +361,14 @@ function Stabilize-GameWindow {
 
 if ($LibraryOnly) { return }
 
+function Invoke-Main {
 $ini=Read-IniFile $Config
 Write-Log "War Thunder Triple Screen started."
 Write-Log "Safety boundary: external config and top-level window APIs only; no injection, game-memory access, renderer hook, or anti-cheat bypass."
 
-if ($RestoreDisplay) { Restore-DisplayState; exit 0 }
+if ($RestoreDisplay) { Restore-DisplayState; return }
 $gameRoot=Find-GameRoot $ini
-if ($RestoreConfig) { Restore-WarThunderConfig $gameRoot; exit 0 }
+if ($RestoreConfig) { Restore-WarThunderConfig $gameRoot; return }
 
 $screens=Get-ScreenSnapshot; Write-ScreenLog $screens; $row=Get-PrimaryRow $screens $ini; Test-MonitorScale $row $ini
 $plan=Get-DisplayPlan $row $ini; $target=Get-TargetFromPlan $plan
@@ -332,7 +376,7 @@ foreach ($p in $plan) { Write-Log ("Plan {0}: {1}x{2}@{3} -> x={4} y={5} {6}x{7}
 Write-Log ("Target: x={0} y={1} width={2} height={3}." -f $target.X,$target.Y,$target.Width,$target.Height)
 
 $needsDisplayChange=@($plan | Where-Object { $_.OldX-ne$_.X -or $_.OldY-ne$_.Y -or $_.OldWidth-ne$_.Width -or $_.OldHeight-ne$_.Height -or $_.OldFrequency-ne$_.Frequency }).Count -gt 0
-if ($DryRun) { Write-Log "Dry run complete: no display, config, launcher, or window changes were made."; exit 0 }
+if ($DryRun) { Write-Log "Dry run complete: no display, config, launcher, or window changes were made."; return }
 
 $processName=Get-IniValue $ini "Game" "ProcessName" "aces"
 $existing=@([Diagnostics.Process]::GetProcessesByName($processName))
@@ -344,21 +388,24 @@ if ($Attach) {
     Write-Log ("Found existing {0}.exe pid={1}." -f $game.ProcessName,$game.Id)
     Stabilize-GameWindow $game $target $ini
     Write-Log "Current War Thunder window corrected."
-    exit 0
+    return
 }
 if ($existing.Count -gt 0 -and (Get-IniBool $ini "Game" "RequireClosedBeforeConfig" $true)) { throw "Close War Thunder before running the wrapper so the new render resolution is applied at startup." }
-if ($needsDisplayChange -and (Test-Path -LiteralPath $DisplayStatePath)) { throw "A previous display restore state already exists. Run .\WarThunderTripleScreen.ps1 -RestoreDisplay before continuing." }
+# An interrupted session (closed console, crash, power loss) leaves the ORIGINAL layout on disk.
+# Keep it as the restore target instead of refusing to start or overwriting it with a temporary row.
+$pendingRestore=Test-Path -LiteralPath $DisplayStatePath
+if ($pendingRestore) { Write-Log "Found the display layout saved by an interrupted session; it will be restored when this session ends." "WARN" }
 
-$displayChanged=$false
+$displayChanged=$pendingRestore
 try {
-    if ($needsDisplayChange) { Save-DisplayState $plan; Apply-DisplayPlan $plan; $displayChanged=$true; Write-Log "Applied the temporary equal-resolution display row." }
+    if ($needsDisplayChange) { if (-not $pendingRestore) { Save-DisplayState $plan }; $displayChanged=$true; Apply-DisplayPlan $plan; Write-Log "Applied the temporary equal-resolution display row." }
     Set-WarThunderConfig $gameRoot $target $ini
+    $launcher=Get-IniValue $ini "Game" "LauncherPath" ""; if (-not $launcher) { $launcher=Join-Path $gameRoot "launcher.exe" }
     if (-not $NoLaunch -and (Get-IniBool $ini "Game" "AutoLaunchLauncher" $true)) {
-        $launcher=Get-IniValue $ini "Game" "LauncherPath" ""; if (-not $launcher) { $launcher=Join-Path $gameRoot "launcher.exe" }
         if (-not (Test-Path -LiteralPath $launcher)) { throw "War Thunder launcher not found: $launcher" }
         Start-Process -FilePath $launcher | Out-Null; Write-Log "Started the official War Thunder launcher. Click Play if it does not start the game automatically."
     } else { Write-Log "Launch War Thunder through its normal launcher; waiting for the game window." }
-    $wait=Get-IniInt $ini "Window" "WaitSeconds" 240; $game=Get-GameWindow $processName $wait
+    $wait=Get-IniInt $ini "Window" "WaitSeconds" 240; $game=Get-GameWindow $processName $wait $launcher
     Write-Log ("Found {0}.exe pid={1}." -f $game.ProcessName,$game.Id)
     Stabilize-GameWindow $game $target $ini
     if ($displayChanged -and (Get-IniBool $ini "Display" "RestoreAfterGame" $true)) { Write-Log "Waiting for War Thunder to close before restoring the previous display layout."; $game.WaitForExit() }
@@ -368,3 +415,9 @@ try {
     }
 }
 Write-Log "Done. Log: $LogPath"
+}
+
+# Exit codes: 0 done, 1 error, 2 cancelled (launcher closed before the game started).
+try { Invoke-Main; exit 0 }
+catch [System.OperationCanceledException] { Write-Log $_.Exception.Message "WARN"; Write-Log "Session cancelled. Log: $LogPath" "WARN"; exit 2 }
+catch { Write-Log $_.Exception.Message "ERROR"; Write-Log "Log: $LogPath" "ERROR"; exit 1 }
